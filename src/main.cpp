@@ -5,6 +5,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <imm.h>
+#include <shobjidl.h>
 #include <uxtheme.h>
 
 #include <algorithm>
@@ -43,6 +44,7 @@ enum ControlId {
     IDC_CALCULATE_BUTTON,
     IDC_RESULT_EDIT,
     IDC_STATUS_LABEL,
+    IDC_EXPORT_BUTTON,
 };
 
 struct CatalogItem {
@@ -74,6 +76,7 @@ HWND g_lootList = nullptr;
 HWND g_removeButton = nullptr;
 HWND g_clearButton = nullptr;
 HWND g_calculateButton = nullptr;
+HWND g_exportButton = nullptr;
 HWND g_resultEdit = nullptr;
 HWND g_statusLabel = nullptr;
 HWND g_inputGroup = nullptr;
@@ -651,6 +654,197 @@ void calculateAndDisplay() {
     setLocalizedText(g_resultEdit, output.str());
 }
 
+std::wstring buildExportReport() {
+    SYSTEMTIME localTime{};
+    GetLocalTime(&localTime);
+
+    std::wostringstream output;
+    output << localize(L"科兹中心侦察清单与最优拿取方案") << L"\r\n"
+           << localize(L"导出时间：")
+           << std::setfill(L'0') << std::setw(4) << localTime.wYear << L"-"
+           << std::setw(2) << localTime.wMonth << L"-"
+           << std::setw(2) << localTime.wDay << L" "
+           << std::setw(2) << localTime.wHour << L":"
+           << std::setw(2) << localTime.wMinute << L":"
+           << std::setw(2) << localTime.wSecond << L"\r\n"
+           << localize(L"游玩人数：") << playerCount() << localize(L" 人") << L"\r\n"
+           << localize(L"任务难度：")
+           << localize(rewardPerChallenge() == 100000 ? L"困难" : L"简单")
+           << L"\r\n\r\n"
+           << L"============================================================\r\n"
+           << localize(L"【侦察清单】") << L"\r\n"
+           << localize(L"共 ") << g_inputs.size() << localize(L" 件物品") << L"\r\n\r\n";
+
+    for (std::size_t i = 0; i < g_inputs.size(); ++i) {
+        const auto& input = g_inputs[i];
+        output << (i + 1) << L". "
+               << (input.buyerDesignated ? localize(L"【买家指定】") : L"")
+               << localize(input.name) << L"［" << localize(input.location) << L"］\r\n"
+               << L"   " << localize(L"价值：") << formatCurrency(input.unitValue)
+               << L"    " << localize(L"背包占用：") << input.capacityPercent << L"%"
+               << L"    " << localize(L"状态：")
+               << localize(input.requiresMultiplayer && !isMultiplayer() ? L"已排除" : L"可参与")
+               << L"\r\n";
+    }
+
+    output << L"\r\n============================================================\r\n"
+           << localize(L"【最优拿取方案】") << L"\r\n\r\n"
+           << getWindowText(g_resultEdit) << L"\r\n";
+    return output.str();
+}
+
+std::optional<std::wstring> chooseExportDirectory() {
+    IFileDialog* dialog = nullptr;
+    HRESULT result = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&dialog));
+    if (FAILED(result)) {
+        showLocalizedMessage(L"无法打开目录选择窗口。", L"导出失败",
+                             MB_OK | MB_ICONERROR);
+        return std::nullopt;
+    }
+
+    DWORD options = 0;
+    result = dialog->GetOptions(&options);
+    if (SUCCEEDED(result)) {
+        result = dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                                    FOS_PATHMUSTEXIST);
+    }
+    if (SUCCEEDED(result)) {
+        const auto title = localize(L"选择 TXT 导出目录");
+        const auto confirmLabel = localize(L"导出到此文件夹");
+        dialog->SetTitle(title.c_str());
+        dialog->SetOkButtonLabel(confirmLabel.c_str());
+        result = dialog->Show(g_mainWindow);
+    }
+
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        dialog->Release();
+        return std::nullopt;
+    }
+
+    IShellItem* selectedFolder = nullptr;
+    if (SUCCEEDED(result)) {
+        result = dialog->GetResult(&selectedFolder);
+    }
+
+    PWSTR folderPath = nullptr;
+    if (SUCCEEDED(result)) {
+        result = selectedFolder->GetDisplayName(SIGDN_FILESYSPATH, &folderPath);
+    }
+
+    std::optional<std::wstring> directory;
+    if (SUCCEEDED(result) && folderPath) {
+        directory = folderPath;
+    } else {
+        showLocalizedMessage(L"无法读取所选目录。", L"导出失败",
+                             MB_OK | MB_ICONERROR);
+    }
+
+    CoTaskMemFree(folderPath);
+    if (selectedFolder) {
+        selectedFolder->Release();
+    }
+    dialog->Release();
+    return directory;
+}
+
+bool writeUtf8Report(const std::wstring& directory,
+                     const std::wstring& report,
+                     std::wstring& exportedPath,
+                     DWORD& errorCode) {
+    const int byteCount = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, report.data(), static_cast<int>(report.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (byteCount <= 0) {
+        errorCode = GetLastError();
+        return false;
+    }
+
+    std::string utf8(static_cast<std::size_t>(byteCount), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, report.data(),
+                            static_cast<int>(report.size()), utf8.data(), byteCount,
+                            nullptr, nullptr) <= 0) {
+        errorCode = GetLastError();
+        return false;
+    }
+
+    SYSTEMTIME localTime{};
+    GetLocalTime(&localTime);
+    wchar_t timestamp[32]{};
+    swprintf_s(timestamp, L"%04u%02u%02u_%02u%02u%02u",
+               localTime.wYear, localTime.wMonth, localTime.wDay,
+               localTime.wHour, localTime.wMinute, localTime.wSecond);
+
+    std::wstring pathPrefix = directory;
+    if (!pathPrefix.empty() && pathPrefix.back() != L'\\' && pathPrefix.back() != L'/') {
+        pathPrefix.push_back(L'\\');
+    }
+    const auto baseName = localize(L"科兹中心侦察清单和最优拿取方案_") + timestamp;
+
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (int suffix = 0; suffix < 1000; ++suffix) {
+        exportedPath = pathPrefix + baseName;
+        if (suffix > 0) {
+            exportedPath += L"_" + std::to_wstring(suffix + 1);
+        }
+        exportedPath += L".txt";
+        file = CreateFileW(exportedPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) {
+            break;
+        }
+    }
+
+    if (file == INVALID_HANDLE_VALUE) {
+        errorCode = GetLastError();
+        return false;
+    }
+
+    constexpr unsigned char utf8Bom[] = {0xEF, 0xBB, 0xBF};
+    DWORD written = 0;
+    bool succeeded = WriteFile(file, utf8Bom, static_cast<DWORD>(sizeof(utf8Bom)),
+                               &written, nullptr) != FALSE && written == sizeof(utf8Bom);
+    if (succeeded) {
+        succeeded = WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()),
+                              &written, nullptr) != FALSE && written == utf8.size();
+    }
+    if (!succeeded) {
+        errorCode = GetLastError();
+    }
+    CloseHandle(file);
+
+    if (!succeeded) {
+        DeleteFileW(exportedPath.c_str());
+    }
+    return succeeded;
+}
+
+void exportReport() {
+    if (g_inputs.empty()) {
+        showLocalizedMessage(L"请先录入侦察目标，再导出清单和最优方案。", L"暂无可导出内容",
+                             MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    calculateAndDisplay();
+    const auto directory = chooseExportDirectory();
+    if (!directory) {
+        return;
+    }
+
+    std::wstring exportedPath;
+    DWORD errorCode = ERROR_SUCCESS;
+    if (!writeUtf8Report(*directory, buildExportReport(), exportedPath, errorCode)) {
+        const std::wstring message = L"无法写入 TXT 文件。\r\n\r\n错误代码：" +
+                                     std::to_wstring(errorCode);
+        showLocalizedMessage(message, L"导出失败", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    const std::wstring message = L"侦察清单和最优拿取方案已导出：\r\n\r\n" + exportedPath;
+    showLocalizedMessage(message, L"导出完成", MB_OK | MB_ICONINFORMATION);
+}
+
 void addCurrentTarget() {
     auto catalogIndex = selectedCatalogIndex();
     if (!catalogIndex) {
@@ -744,7 +938,7 @@ void layoutControls(int width, int height) {
         int width;
         int height;
     };
-    const std::array<ControlPlacement, 24> placements{{
+    const std::array<ControlPlacement, 25> placements{{
         {g_titleLabel, margin, 15, contentWidth - 515, 40},
         {g_subtitleLabel, margin, 58, contentWidth - 515, 28},
         {g_languageLabel, width - margin - 500, 29, 90, 30},
@@ -765,10 +959,11 @@ void layoutControls(int width, int height) {
 
         {g_listGroup, margin, listTop, contentWidth, listGroupHeight},
         {g_lootList, margin + 14, listViewTop, contentWidth - 28, listViewHeight},
-        {g_statusLabel, margin + 18, footerTop, 490, 36},
-        {g_removeButton, width - margin - 430, footerTop, 130, 36},
-        {g_clearButton, width - margin - 290, footerTop, 120, 36},
-        {g_calculateButton, width - margin - 160, footerTop, 145, 36},
+        {g_statusLabel, margin + 18, footerTop, 465, 36},
+        {g_removeButton, width - margin - 525, footerTop, 120, 36},
+        {g_clearButton, width - margin - 395, footerTop, 110, 36},
+        {g_calculateButton, width - margin - 275, footerTop, 145, 36},
+        {g_exportButton, width - margin - 120, footerTop, 120, 36},
 
         {g_resultGroup, margin, resultTop, contentWidth, resultHeight},
         {g_resultEdit, margin + 14, resultTop + 27, contentWidth - 28, resultHeight - 41},
@@ -884,6 +1079,8 @@ void createUi() {
                                 IDC_CLEAR_BUTTON);
     g_calculateButton = makeControl(0, L"BUTTON", L"计算最优方案",
                                     BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_CALCULATE_BUTTON);
+    g_exportButton = makeControl(0, L"BUTTON", L"导出 TXT",
+                                 BS_PUSHBUTTON | WS_TABSTOP, IDC_EXPORT_BUTTON);
 
     g_resultGroup = makeControl(0, L"BUTTON", L"3. 最优拿取方案",
                                 BS_GROUPBOX | WS_CLIPSIBLINGS, 0);
@@ -898,7 +1095,7 @@ void createUi() {
         g_targetCombo, g_valueEdit, g_designatedCheck,
         g_addButton, g_difficultyLabel, g_difficultyCombo,
         g_referenceLabel, g_listGroup, g_lootList, g_statusLabel, g_removeButton,
-        g_clearButton, g_calculateButton, g_resultGroup, g_resultEdit};
+        g_clearButton, g_calculateButton, g_exportButton, g_resultGroup, g_resultEdit};
     for (const HWND control : controls) {
         setFont(control);
     }
@@ -935,6 +1132,7 @@ void refreshLanguageUi() {
     setLocalizedText(g_removeButton, L"移除选中");
     setLocalizedText(g_clearButton, L"清空清单");
     setLocalizedText(g_calculateButton, L"计算最优方案");
+    setLocalizedText(g_exportButton, L"导出 TXT");
     setLocalizedText(g_resultGroup, L"3. 最优拿取方案");
 
     rebuildPlayerCountOptions();
@@ -1027,6 +1225,10 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             calculateAndDisplay();
             return 0;
         }
+        if (id == IDC_EXPORT_BUTTON && notification == BN_CLICKED) {
+            exportReport();
+            return 0;
+        }
         break;
     }
     case WM_CTLCOLORSTATIC: {
@@ -1057,6 +1259,9 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
     SetProcessDPIAware();
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED |
+                                                       COINIT_DISABLE_OLE1DDE);
+    const bool uninitializeCom = SUCCEEDED(comResult);
 
     INITCOMMONCONTROLSEX commonControls{sizeof(commonControls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&commonControls);
@@ -1105,5 +1310,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     DeleteObject(g_titleFont);
     DeleteObject(g_font);
     DeleteObject(g_backgroundBrush);
+    if (uninitializeCom) {
+        CoUninitialize();
+    }
     return static_cast<int>(message.wParam);
 }

@@ -21,6 +21,8 @@ target_link_libraries(KortzCenterCalculator PRIVATE
     kortz_optimizer
     comctl32
     imm32
+    ole32
+    uuid
     uxtheme
 )
 target_compile_definitions(KortzCenterCalculator PRIVATE UNICODE _UNICODE)
