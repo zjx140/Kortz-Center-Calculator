@@ -1,5 +1,7 @@
 #include "optimizer.h"
+#include "primary_targets.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <vector>
@@ -17,6 +19,25 @@ void check(bool condition, const char* message) {
 
 int main() {
     using kortz::LootInput;
+
+    {
+        const auto& targets = kortz::kPrimaryTargets;
+        const auto target = std::find_if(targets.begin(), targets.end(),
+            [](const kortz::PrimaryTarget& item) { return item.name == L"巧取豪夺"; });
+        check(target != targets.end(), "workbook target is available");
+        check(target->valueFor(false, false, false) == 365500, "standard primary target value");
+        check(target->valueFor(true, false, false) == 401500, "hard value uses workbook column");
+        check(target->valueFor(false, true, false) == 1460000, "weekly value uses workbook column");
+        check(target->valueFor(true, true, false) == 1606000, "hard weekly value uses workbook column");
+        check(target->canRetain && target->valueFor(true, true, true) == 0,
+              "retaining a primary target overrides difficulty and weekly value");
+
+        const auto rewardTarget = std::find_if(targets.begin(), targets.end(),
+            [](const kortz::PrimaryTarget& item) { return item.name == L"最后的放纵"; });
+        check(rewardTarget != targets.end(), "reward target is available");
+        check(!rewardTarget->canRetain && rewardTarget->valueFor(true, true, true) == 2117500,
+              "reward target keeps its payout even if retention is requested");
+    }
 
     {
         const std::vector<LootInput> inputs = {

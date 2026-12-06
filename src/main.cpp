@@ -1,4 +1,6 @@
 #include "optimizer.h"
+#include "primary_targets.h"
+#include "target_names.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -45,6 +47,9 @@ enum ControlId {
     IDC_RESULT_EDIT,
     IDC_STATUS_LABEL,
     IDC_EXPORT_BUTTON,
+    IDC_PRIMARY_TARGET,
+    IDC_WEEKLY_FIRST,
+    IDC_RETAIN_PRIMARY,
 };
 
 struct CatalogItem {
@@ -67,6 +72,10 @@ HWND g_languageCombo = nullptr;
 HWND g_languageLabel = nullptr;
 HWND g_difficultyCombo = nullptr;
 HWND g_difficultyLabel = nullptr;
+HWND g_primaryTargetCombo = nullptr;
+HWND g_primaryTargetLabel = nullptr;
+HWND g_weeklyFirstCheck = nullptr;
+HWND g_retainPrimaryCheck = nullptr;
 HWND g_targetCombo = nullptr;
 HWND g_valueEdit = nullptr;
 HWND g_designatedCheck = nullptr;
@@ -115,6 +124,10 @@ std::wstring localize(std::wstring_view simplified) {
     return converted;
 }
 
+std::wstring_view localizedTargetName(std::wstring_view simplified) {
+    return kortz::targetNameForLanguage(simplified, g_traditionalChinese);
+}
+
 void setLocalizedText(HWND window, std::wstring_view simplified) {
     const auto text = localize(simplified);
     SetWindowTextW(window, text.c_str());
@@ -126,25 +139,25 @@ int showLocalizedMessage(std::wstring_view message, std::wstring_view title, UIN
     return MessageBoxW(g_mainWindow, localizedMessage.c_str(), localizedTitle.c_str(), type);
 }
 
-std::wstring formatNumber(std::int64_t value) {
-    const bool negative = value < 0;
-    auto digits = std::to_wstring(negative ? -value : value);
+std::wstring formatNumber(std::uint64_t value) {
+    auto digits = std::to_wstring(value);
     for (int i = static_cast<int>(digits.size()) - 3; i > 0; i -= 3) {
         digits.insert(static_cast<std::size_t>(i), L",");
     }
-    return (negative ? L"-" : L"") + digits;
+    return digits;
 }
 
-std::wstring formatCurrency(std::int64_t value) {
+std::wstring formatCurrency(std::uint64_t value) {
     return L"$" + formatNumber(value);
 }
 
-std::wstring formatPerPlayerShare(const kortz::EqualShare& share) {
-    std::wstring text = formatCurrency(share.perPlayer) + L" / 人";
+std::wstring formatShare(const kortz::EqualShare& share, std::wstring_view unit = L" / 人") {
+    std::wstring text = formatCurrency(share.perPlayer);
+    text += unit;
     if (share.roundingRemainder != 0) {
-        text = L"约 " + text + L"（余 " +
+        text = localize(L"约 ") + text + localize(L"（余 ") +
                formatCurrency(share.roundingRemainder) +
-               L" 由游戏最终结算取整）";
+               localize(L" 由游戏最终结算取整）");
     }
     return text;
 }
@@ -186,8 +199,29 @@ bool isMultiplayer() {
     return playerCount() >= 2;
 }
 
-std::int64_t rewardPerChallenge() {
-    return ComboBox_GetCurSel(g_difficultyCombo) == 1 ? 100000 : 50000;
+bool isHardDifficulty() {
+    return ComboBox_GetCurSel(g_difficultyCombo) == 1;
+}
+
+const kortz::PrimaryTarget* selectedPrimaryTarget() {
+    const int selection = ComboBox_GetCurSel(g_primaryTargetCombo);
+    if (selection <= 0 || static_cast<std::size_t>(selection) > kortz::kPrimaryTargets.size()) {
+        return nullptr;
+    }
+    return &kortz::kPrimaryTargets[static_cast<std::size_t>(selection - 1)];
+}
+
+void updatePrimaryTargetControls() {
+    const auto* target = selectedPrimaryTarget();
+    const bool canRetain = target && target->canRetain;
+    if (!target) {
+        Button_SetCheck(g_weeklyFirstCheck, BST_UNCHECKED);
+    }
+    if (!canRetain) {
+        Button_SetCheck(g_retainPrimaryCheck, BST_UNCHECKED);
+    }
+    EnableWindow(g_weeklyFirstCheck, target != nullptr);
+    EnableWindow(g_retainPrimaryCheck, canRetain);
 }
 
 void addCatalogItems(const std::vector<std::wstring>& names,
@@ -287,6 +321,18 @@ void rebuildDifficultyOptions() {
     ComboBox_SetCurSel(g_difficultyCombo, previousSelection);
 }
 
+void rebuildPrimaryTargetOptions() {
+    const int previousSelection = std::max(0, ComboBox_GetCurSel(g_primaryTargetCombo));
+    ComboBox_ResetContent(g_primaryTargetCombo);
+    ComboBox_AddString(g_primaryTargetCombo, localize(L"未选择").c_str());
+    for (const auto& target : kortz::kPrimaryTargets) {
+        const std::wstring displayed(localizedTargetName(target.name));
+        ComboBox_AddString(g_primaryTargetCombo, displayed.c_str());
+    }
+    ComboBox_SetCurSel(g_primaryTargetCombo, previousSelection);
+    updatePrimaryTargetControls();
+}
+
 std::optional<std::size_t> selectedCatalogIndex() {
     const int selection = ComboBox_GetCurSel(g_targetCombo);
     if (selection == CB_ERR) {
@@ -301,9 +347,8 @@ std::optional<std::size_t> selectedCatalogIndex() {
 }
 
 std::wstring targetDisplayLabel(const CatalogItem& item) {
-    const std::wstring label = item.name + L"  ·  " + item.location + L"  ·  " +
-                               std::to_wstring(item.capacityPercent) + L"%";
-    return localize(label);
+    return std::wstring(localizedTargetName(item.name)) + L"  ·  " + localize(item.location) +
+           L"  ·  " + std::to_wstring(item.capacityPercent) + L"%";
 }
 
 bool targetNameAlreadyAdded(std::wstring_view name) {
@@ -456,7 +501,7 @@ void refreshListView() {
         LVITEMW item{};
         item.mask = LVIF_TEXT | LVIF_PARAM;
         item.iItem = static_cast<int>(i);
-        auto displayedName = localize(input.name);
+        std::wstring displayedName(localizedTargetName(input.name));
         item.pszText = displayedName.data();
         item.lParam = static_cast<LPARAM>(i);
         ListView_InsertItem(g_lootList, &item);
@@ -488,81 +533,126 @@ void refreshListView() {
 }
 
 void calculateAndDisplay() {
-    if (g_inputs.empty()) {
+    const auto* primaryTarget = selectedPrimaryTarget();
+    if (g_inputs.empty() && !primaryTarget) {
         setLocalizedText(g_resultEdit,
-            L"尚未录入侦察目标。\r\n\r\n请选择目标、填写侦察到的实际价值，然后点击“加入清单”。");
+            L"请选择主要目标，或填写侦察到的次要目标实际价值并加入清单。");
         return;
     }
 
     const int players = playerCount();
-    const auto reward = rewardPerChallenge();
-    const auto result = kortz::optimizeLoot(g_inputs, players, 100, reward, reward);
+    const bool hard = isHardDifficulty();
+    const bool weeklyFirst = Button_GetCheck(g_weeklyFirstCheck) == BST_CHECKED;
+    const bool retained = Button_GetCheck(g_retainPrimaryCheck) == BST_CHECKED;
+    const auto primaryValue = primaryTarget ? primaryTarget->valueFor(hard, weeklyFirst, retained) : 0;
     std::wostringstream output;
-    output << L"游玩人数：" << players << L" 人    难度："
-           << (reward == 100000 ? L"困难" : L"简单") << L"\r\n\r\n"
-           << L"【确定收益最优方案】\r\n";
-    if (players >= 2 && !result.allBagsFull) {
-        output << L"结论：现有目标无法让所有玩家都恰好装满 100% 背包。\r\n"
-               << L"下面显示最接近的均衡分配，仅供调整侦察清单时参考。\r\n"
-               << L"参考目标价值：" << formatCurrency(result.lootValue) << L"\r\n";
+    output << localize(L"游玩人数：") << players << localize(L" 人    难度：")
+           << localize(hard ? L"困难" : L"简单") << L"\r\n"
+           << localize(L"主要目标：");
+    if (primaryTarget) {
+        output << localizedTargetName(primaryTarget->name)
+               << localize(L"    每周首次：") << (weeklyFirst ? L"是" : L"否")
+               << L"    保留：" << (retained ? L"是" : L"否");
     } else {
-        output << L"目标本身价值：" << formatCurrency(result.lootValue) << L"\r\n";
-        if (players >= 2) {
-            output << L"结果：所有玩家背包均已装满 100%。\r\n";
+        output << localize(L"未选择");
+    }
+    output << L"\r\n";
+
+    const auto formatWithPrimary = [primaryValue](std::int64_t value) {
+        return formatCurrency(static_cast<std::uint64_t>(value) +
+                              static_cast<std::uint64_t>(primaryValue));
+    };
+    const auto appendTargetValues = [&](std::int64_t secondaryValue, bool reference) {
+        output << localize(reference ? L"参考获取价值（主要＋次要目标）：" :
+                                      L"最终获取价值（主要＋次要目标）：")
+               << formatWithPrimary(secondaryValue) << L"\r\n"
+               << localize(L"主要目标价值：") << formatCurrency(primaryValue)
+               << localize(L"    次要目标价值：") << formatCurrency(secondaryValue) << L"\r\n";
+    };
+    if (g_inputs.empty()) {
+        appendTargetValues(0, false);
+        output << localize(L"\r\n尚未录入次要目标。");
+        SetWindowTextW(g_resultEdit, output.str().c_str());
+        return;
+    }
+
+    const auto appendPlayerPayouts = [&](const kortz::EqualShare& share, bool reference) {
+        if (players < 2) {
+            return;
         }
+        const auto label = localize(reference ? L"参考所得：" : L"确定所得：");
+        if (primaryValue == 0) {
+            output << L"每人" << label << formatShare(share) << L"\r\n";
+            return;
+        }
+        const kortz::EqualShare leaderShare{share.perPlayer + primaryValue, share.roundingRemainder};
+        output << localize(L"队长") << label << formatShare(leaderShare, L"") << L"\r\n"
+               << localize(L"队员") << label << formatShare(share) << L"\r\n";
+    };
+
+    const std::int64_t reward = hard ? 100000 : 50000;
+    const auto result = kortz::optimizeLoot(g_inputs, players, 100, reward, reward);
+    const bool referenceOnly = result.exactFillRequired && !result.allBagsFull;
+    appendTargetValues(result.lootValue, referenceOnly);
+    output << L"\r\n";
+    if (referenceOnly) {
+        output << localize(L"【背包分配参考】\r\n"
+                           L"结论：现有目标无法让所有玩家都恰好装满 100% 背包。\r\n"
+                           L"下面显示最接近的均衡分配，仅供调整侦察清单时参考。\r\n");
+    } else if (players >= 2) {
+        output << localize(L"结果：所有玩家背包均已装满 100%。\r\n");
     }
     if (players >= 2) {
-        output << L"目标价值平分：" << formatCurrency(result.lootValue) << L" ÷ "
+        output << localize(L"次要目标价值平分：") << formatCurrency(result.lootValue) << L" ÷ "
                << players << L" 人 = "
-               << formatPerPlayerShare(result.lootShare) << L"\r\n";
+               << formatShare(result.lootShare) << L"\r\n";
     }
     if (result.designatedQuantity == 0) {
-        output << L"买家请求奖励：未标记买家指定物品，不计奖励。\r\n";
+        output << localize(L"买家请求奖励：未标记买家指定物品，不计奖励。\r\n");
     } else if (result.excludedDesignated202Quantity > 0) {
-        output << L"买家请求奖励：无法获得；有 "
+        output << localize(L"买家请求奖励：无法获得；有 ")
                << result.excludedDesignated202Quantity
-               << L" 件买家指定物品位于 202 展览室，单人无法拿取。\r\n";
+               << localize(L" 件买家指定物品位于 202 展览室，单人无法拿取。\r\n");
     } else if (result.designatedBonusEarned) {
-        output << L"买家请求奖励：已拿齐 " << result.designatedQuantity << L" 件，";
+        output << localize(L"买家请求奖励：已拿齐 ") << result.designatedQuantity << L" 件，";
         if (players >= 2) {
             output << formatCurrency(result.designatedBonusPerPlayer) << L" / 人 × "
                    << players << L" 人 = "
                    << formatCurrency(result.designatedBonusValue) << L"。\r\n";
         } else {
-            output << L"确定获得 " << formatCurrency(result.designatedBonusValue)
+            output << localize(L"确定获得 ") << formatCurrency(result.designatedBonusValue)
                    << L"。\r\n";
         }
     } else {
-        output << L"买家请求奖励：当前确定收益最优方案没有拿齐全部 "
-               << result.designatedQuantity << L" 件指定物品，因此不计奖励。\r\n";
+        output << localize(L"买家请求奖励：当前确定收益最优方案没有拿齐全部 ")
+               << result.designatedQuantity << localize(L" 件指定物品，因此不计奖励。\r\n");
     }
-    if (players >= 2) {
-        output << L"确定团队总收益：" << formatCurrency(result.totalValue) << L"\r\n"
-               << L"每人确定所得："
-               << formatPerPlayerShare(result.guaranteedShare) << L"\r\n\r\n";
-    } else {
-        output << L"确定总收益：" << formatCurrency(result.totalValue) << L"\r\n\r\n";
-    }
+    output << localize(referenceOnly ? L"参考团队总收益：" :
+                       players >= 2 ? L"确定团队总收益：" : L"确定总收益：")
+           << formatWithPrimary(result.totalValue) << L"\r\n";
+    appendPlayerPayouts(result.guaranteedShare, referenceOnly);
+    output << L"\r\n";
 
     const auto appendPlanDetails = [&](const std::vector<kortz::PlayerResult>& planPlayers) {
         if (players >= 2) {
-            output << L"背包携带分配（携带价值不等于个人所得，目标价值由全队平分）：\r\n";
+            output << localize(L"背包携带分配（次要目标价值由全队平分）：\r\n");
         }
         std::vector<int> chosen(g_inputs.size(), 0);
         for (std::size_t playerIndex = 0; playerIndex < planPlayers.size(); ++playerIndex) {
             const auto& player = planPlayers[playerIndex];
             output << L"玩家 " << (playerIndex + 1) << L" 背包："
                    << player.usedCapacityPercent << L"% / 100%，"
-                   << L"携带目标价值 " << formatCurrency(player.totalValue) << L"\r\n";
+                   << localize(L"携带目标价值 ") << formatCurrency(player.totalValue) << L"\r\n";
             if (player.selections.empty()) {
-                output << L"  • 无可拿取目标\r\n";
+                output << localize(L"  • 无可拿取目标\r\n");
             } else {
                 for (const auto& selection : player.selections) {
                     chosen[selection.inputIndex] += selection.quantity;
                     const auto& input = g_inputs[selection.inputIndex];
                     const auto subtotal = input.unitValue * selection.quantity;
-                    output << L"  • " << (input.buyerDesignated ? L"【买家指定】" : L"")
-                           << input.name << L"［" << input.location << L"］  —  "
+                    output << L"  • " << (input.buyerDesignated ? localize(L"【买家指定】") : L"")
+                           << localizedTargetName(input.name) << L"［"
+                           << localize(input.location) << L"］  —  "
                            << input.capacityPercent * selection.quantity << L"%，"
                            << formatCurrency(subtotal) << L"\r\n";
                 }
@@ -572,14 +662,16 @@ void calculateAndDisplay() {
 
         bool hasUnselected = false;
         for (std::size_t i = 0; i < g_inputs.size(); ++i) {
-            const int remaining = g_inputs[i].quantity - chosen[i];
-            if (remaining > 0 && !(g_inputs[i].requiresMultiplayer && !isMultiplayer())) {
+            const auto& input = g_inputs[i];
+            const int remaining = input.quantity - chosen[i];
+            if (remaining > 0 && !(input.requiresMultiplayer && !isMultiplayer())) {
                 if (!hasUnselected) {
-                    output << L"本方案无需拿取：\r\n";
+                    output << localize(L"本方案无需拿取：\r\n");
                     hasUnselected = true;
                 }
-                output << L"  • " << (g_inputs[i].buyerDesignated ? L"【买家指定】" : L"")
-                       << g_inputs[i].name << L"［" << g_inputs[i].location << L"］\r\n";
+                output << L"  • " << (input.buyerDesignated ? localize(L"【买家指定】") : L"")
+                       << localizedTargetName(input.name) << L"［" << localize(input.location)
+                       << L"］\r\n";
             }
         }
     };
@@ -588,70 +680,63 @@ void calculateAndDisplay() {
 
     output << L"\r\n";
     if (result.designatedQuantity == 0) {
-        output << L"【精英挑战参考】\r\n"
-               << L"未标记买家指定物品，暂不生成精英挑战参考方案。\r\n";
+        output << localize(L"【精英挑战参考】\r\n"
+                           L"未标记买家指定物品，暂不生成精英挑战参考方案。\r\n");
     } else if (result.excludedDesignated202Quantity > 0) {
-        output << L"【精英挑战参考】\r\n"
-               << L"不考虑：有 " << result.excludedDesignated202Quantity
-               << L" 件买家指定物品位于 202 展览室，当前单人无法拿齐。\r\n";
+        output << localize(L"【精英挑战参考】\r\n"
+                           L"不考虑：有 ") << result.excludedDesignated202Quantity
+               << localize(L" 件买家指定物品位于 202 展览室，当前单人无法拿齐。\r\n");
     } else if (!result.eliteChallenge.available) {
-        output << L"【精英挑战参考】\r\n"
-               << L"不考虑：现有目标和背包容量无法同时拿齐全部 "
-               << result.designatedQuantity << L" 件买家指定物品。\r\n";
+        output << localize(L"【精英挑战参考】\r\n"
+                           L"不考虑：现有目标和背包容量无法同时拿齐全部 ")
+               << result.designatedQuantity << localize(L" 件买家指定物品。\r\n");
     } else {
         const auto& elite = result.eliteChallenge;
-        output << L"【精英挑战参考方案】\r\n"
-               << L"此方案可以拿齐全部 " << result.designatedQuantity
-               << L" 件买家指定物品，但这只是精英挑战的一个必要条件。\r\n"
-               << L"还需满足其他精英挑战条件；以下精英奖励仅作潜在所得参考。\r\n";
-        if (players >= 2 && !elite.allBagsFull) {
-            output << L"提示：此参考分配未能让所有玩家恰好装满 100% 背包。\r\n";
+        output << localize(L"【精英挑战参考方案】\r\n"
+                           L"此方案可以拿齐全部 ") << result.designatedQuantity
+               << localize(L" 件买家指定物品，但这只是精英挑战的一个必要条件。\r\n"
+                           L"还需满足其他精英挑战条件；以下精英奖励仅作潜在所得参考。\r\n");
+        const bool eliteReferenceOnly = result.exactFillRequired && !elite.allBagsFull;
+        if (eliteReferenceOnly) {
+            output << localize(L"提示：此参考分配未能让所有玩家恰好装满 100% 背包。\r\n");
         }
-        output << L"目标本身价值：" << formatCurrency(elite.lootValue) << L"\r\n"
-               << L"买家请求奖励（独立、确定）："
+        appendTargetValues(elite.lootValue, true);
+        output << localize(L"买家请求奖励：")
                << formatCurrency(elite.buyerDesignatedBonusPerPlayer)
                << L" / 人 × " << players << L" 人 = "
                << formatCurrency(elite.buyerDesignatedBonusValue) << L"\r\n";
         if (players >= 2) {
-            output << L"目标价值平分：" << formatCurrency(elite.lootValue) << L" ÷ "
+            output << localize(L"次要目标价值平分：") << formatCurrency(elite.lootValue) << L" ÷ "
                    << players << L" 人 = "
-                   << formatPerPlayerShare(elite.lootShare) << L"\r\n"
-                   << L"不含精英挑战的确定团队总收益："
-                   << formatCurrency(elite.guaranteedTotalValue) << L"\r\n"
-                   << L"每人确定所得："
-                   << formatPerPlayerShare(elite.guaranteedShare) << L"\r\n";
-        } else {
-            output << L"不含精英挑战的确定总收益："
-                   << formatCurrency(elite.guaranteedTotalValue) << L"\r\n";
+                   << formatShare(elite.lootShare) << L"\r\n";
         }
-        output << L"潜在精英挑战奖励：" << formatCurrency(elite.bonusPerPlayer)
+        output << localize(players >= 2 ? L"团队收益（精英奖励另计）：" : L"收益（精英奖励另计）：")
+               << formatWithPrimary(elite.guaranteedTotalValue) << L"\r\n";
+        appendPlayerPayouts(elite.guaranteedShare, eliteReferenceOnly);
+        output << localize(L"潜在精英挑战奖励：") << formatCurrency(elite.bonusPerPlayer)
                << L" / 人 × " << players << L" 人 = "
                << formatCurrency(elite.teamBonusValue) << L"\r\n"
-               << (players >= 2 ? L"参考最终团队所得（完成精英挑战时）：" :
-                                  L"参考最终所得（完成精英挑战时）：")
-               << formatCurrency(elite.referenceTotalValue) << L"\r\n";
-        if (players >= 2) {
-            output << L"每人参考最终所得："
-                   << formatPerPlayerShare(elite.referenceShare) << L"\r\n";
-        }
+               << localize(players >= 2 ? L"参考最终团队所得（完成精英挑战时）：" :
+                                          L"参考最终所得（完成精英挑战时）：")
+               << formatWithPrimary(elite.referenceTotalValue) << L"\r\n";
+        appendPlayerPayouts(elite.referenceShare, true);
         output << L"\r\n";
         if (elite.sameAsPrimaryPlan) {
-            output << L"拿取方案与上方确定收益最优方案相同，不再重复列出。\r\n";
+            output << localize(L"拿取方案与上方确定收益最优方案相同，不再重复列出。\r\n");
         } else {
             appendPlanDetails(elite.players);
         }
     }
 
     if (result.excluded202Quantity > 0) {
-        output << L"\r\n提示：当前为单人游玩，已自动排除 "
-               << result.excluded202Quantity << L" 件 202 展览室目标。";
+        output << localize(L"\r\n提示：当前为单人游玩，已自动排除 ")
+               << result.excluded202Quantity << localize(L" 件 202 展览室目标。");
     }
-    output << L"\r\n\r\n注意：此收益并非最终收益，尚未计算主要目标和脱身载具报酬；"
-           << L"队长需要加上主要目标及脱身载具报酬（脱身载具报酬仅由队长获得），"
-           << L"队员需要加上 $100,000（简单）/$200,000（困难）。当前为"
-           << (reward == 100000 ? L"困难难度，每名队员加上 $200,000。" :
-                                  L"简单难度，每名队员加上 $100,000。");
-    setLocalizedText(g_resultEdit, output.str());
+    output << localize(L"\r\n\r\n队长另计脱身载具报酬。");
+    if (players >= 2) {
+        output << localize(L"当前难度下每名队员另计 ") << formatCurrency(hard ? 200000 : 100000) << L"。";
+    }
+    SetWindowTextW(g_resultEdit, output.str().c_str());
 }
 
 std::wstring buildExportReport() {
@@ -669,17 +754,17 @@ std::wstring buildExportReport() {
            << std::setw(2) << localTime.wSecond << L"\r\n"
            << localize(L"游玩人数：") << playerCount() << localize(L" 人") << L"\r\n"
            << localize(L"任务难度：")
-           << localize(rewardPerChallenge() == 100000 ? L"困难" : L"简单")
+           << localize(isHardDifficulty() ? L"困难" : L"简单")
            << L"\r\n\r\n"
            << L"============================================================\r\n"
-           << localize(L"【侦察清单】") << L"\r\n"
+           << localize(L"【次要目标侦察清单】") << L"\r\n"
            << localize(L"共 ") << g_inputs.size() << localize(L" 件物品") << L"\r\n\r\n";
 
     for (std::size_t i = 0; i < g_inputs.size(); ++i) {
         const auto& input = g_inputs[i];
         output << (i + 1) << L". "
                << (input.buyerDesignated ? localize(L"【买家指定】") : L"")
-               << localize(input.name) << L"［" << localize(input.location) << L"］\r\n"
+               << localizedTargetName(input.name) << L"［" << localize(input.location) << L"］\r\n"
                << L"   " << localize(L"价值：") << formatCurrency(input.unitValue)
                << L"    " << localize(L"背包占用：") << input.capacityPercent << L"%"
                << L"    " << localize(L"状态：")
@@ -820,8 +905,8 @@ bool writeUtf8Report(const std::wstring& directory,
 }
 
 void exportReport() {
-    if (g_inputs.empty()) {
-        showLocalizedMessage(L"请先录入侦察目标，再导出清单和最优方案。", L"暂无可导出内容",
+    if (g_inputs.empty() && !selectedPrimaryTarget()) {
+        showLocalizedMessage(L"请先选择主要目标或录入次要目标，再导出清单和方案。", L"暂无可导出内容",
                              MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -920,9 +1005,9 @@ void layoutControls(int width, int height) {
     constexpr int margin = 24;
     const int contentWidth = std::max(760, width - margin * 2);
     const int comboWidth = std::max(320, contentWidth - 555);
-    const int listTop = 276;
+    const int listTop = 294;
     const int available = std::max(390, height - listTop - margin);
-    const int listGroupHeight = std::max(245, available * 52 / 100);
+    const int listGroupHeight = std::max(198, available * 48 / 100);
     const int listGroupBottom = listTop + listGroupHeight;
     const int footerTop = listGroupBottom - 51;
     constexpr int listFooterGap = 8;
@@ -938,7 +1023,7 @@ void layoutControls(int width, int height) {
         int width;
         int height;
     };
-    const std::array<ControlPlacement, 25> placements{{
+    const std::array<ControlPlacement, 29> placements{{
         {g_titleLabel, margin, 15, contentWidth - 515, 40},
         {g_subtitleLabel, margin, 58, contentWidth - 515, 28},
         {g_languageLabel, width - margin - 500, 29, 90, 30},
@@ -946,16 +1031,20 @@ void layoutControls(int width, int height) {
         {g_playerCountLabel, width - margin - 265, 29, 85, 30},
         {g_playerCountCombo, width - margin - 175, 24, 175, 180},
 
-        {g_inputGroup, margin, 98, contentWidth, 166},
-        {g_targetLabel, margin + 18, 127, comboWidth, 25},
-        {g_targetCombo, margin + 18, 153, comboWidth, 330},
-        {g_valueLabel, margin + 30 + comboWidth, 127, 150, 25},
-        {g_valueEdit, margin + 30 + comboWidth, 153, 150, 34},
-        {g_designatedCheck, margin + 192 + comboWidth, 153, 160, 34},
-        {g_addButton, margin + 362 + comboWidth, 151, 145, 38},
-        {g_difficultyLabel, margin + 18, 207, 80, 30},
-        {g_difficultyCombo, margin + 103, 202, 270, 180},
-        {g_referenceLabel, margin + 390, 207, contentWidth - 408, 32},
+        {g_inputGroup, margin, 98, contentWidth, 184},
+        {g_difficultyLabel, margin + 18, 130, 80, 30},
+        {g_difficultyCombo, margin + 103, 125, 270, 180},
+        {g_primaryTargetLabel, margin + 395, 130, 80, 30},
+        {g_primaryTargetCombo, margin + 480, 125, 220, 350},
+        {g_weeklyFirstCheck, margin + 715, 123, 120, 34},
+        {g_retainPrimaryCheck, margin + 850, 123, 145, 34},
+        {g_targetLabel, margin + 18, 173, comboWidth, 25},
+        {g_targetCombo, margin + 18, 199, comboWidth, 330},
+        {g_valueLabel, margin + 30 + comboWidth, 173, 150, 25},
+        {g_valueEdit, margin + 30 + comboWidth, 199, 150, 34},
+        {g_designatedCheck, margin + 192 + comboWidth, 199, 160, 34},
+        {g_addButton, margin + 362 + comboWidth, 197, 145, 38},
+        {g_referenceLabel, margin + 18, 243, contentWidth - 36, 32},
 
         {g_listGroup, margin, listTop, contentWidth, listGroupHeight},
         {g_lootList, margin + 14, listViewTop, contentWidth - 28, listViewHeight},
@@ -966,7 +1055,7 @@ void layoutControls(int width, int height) {
         {g_exportButton, width - margin - 120, footerTop, 120, 36},
 
         {g_resultGroup, margin, resultTop, contentWidth, resultHeight},
-        {g_resultEdit, margin + 14, resultTop + 27, contentWidth - 28, resultHeight - 41},
+        {g_resultEdit, margin + 14, resultTop + 27, contentWidth - 28, resultHeight - 37},
     }};
 
     HDWP deferred = BeginDeferWindowPos(static_cast<int>(placements.size()));
@@ -1022,7 +1111,7 @@ void layoutControls(int width, int height) {
 void createUi() {
     g_titleLabel = makeControl(0, L"STATIC", L"科兹中心目标价值计算器", SS_LEFT, 0);
     g_subtitleLabel = makeControl(0, L"STATIC",
-        L"录入侦察到的实际价值，自动求出 100% 背包容量内的最高价值组合。", SS_LEFT, 0);
+        L"按侦察价值计算拿取方案与总收益。", SS_LEFT, 0);
     g_languageLabel = makeControl(0, L"STATIC", L"界面语言", SS_LEFT, 0);
     g_languageCombo = makeControl(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
         CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, IDC_LANGUAGE);
@@ -1033,9 +1122,19 @@ void createUi() {
     g_playerCountCombo = makeControl(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
         CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, IDC_PLAYER_COUNT);
 
-    g_inputGroup = makeControl(0, L"BUTTON", L"1. 添加侦察目标",
+    g_inputGroup = makeControl(0, L"BUTTON", L"1. 录入主要与次要目标",
                                BS_GROUPBOX | WS_CLIPSIBLINGS, 0);
-    g_targetLabel = makeControl(0, L"STATIC", L"目标与地点", SS_LEFT, 0);
+    g_difficultyLabel = makeControl(0, L"STATIC", L"任务难度", SS_LEFT, 0);
+    g_difficultyCombo = makeControl(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
+        CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, IDC_DIFFICULTY);
+    g_primaryTargetLabel = makeControl(0, L"STATIC", L"主要目标", SS_LEFT, 0);
+    g_primaryTargetCombo = makeControl(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
+        CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, IDC_PRIMARY_TARGET);
+    g_weeklyFirstCheck = makeControl(0, L"BUTTON", L"每周首次",
+        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_WEEKLY_FIRST);
+    g_retainPrimaryCheck = makeControl(0, L"BUTTON", L"保留主要目标",
+        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_RETAIN_PRIMARY);
+    g_targetLabel = makeControl(0, L"STATIC", L"次要目标与地点", SS_LEFT, 0);
     g_valueLabel = makeControl(0, L"STATIC", L"实际价值（$）", SS_LEFT, 0);
     g_targetCombo = makeControl(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
                                 CBS_DROPDOWN | CBS_HASSTRINGS | CBS_AUTOHSCROLL |
@@ -1047,13 +1146,10 @@ void createUi() {
                                     BS_AUTOCHECKBOX | WS_TABSTOP, IDC_DESIGNATED);
     g_addButton = makeControl(0, L"BUTTON", L"加入清单", BS_PUSHBUTTON | WS_TABSTOP,
                               IDC_ADD_BUTTON);
-    g_difficultyLabel = makeControl(0, L"STATIC", L"任务难度", SS_LEFT, 0);
-    g_difficultyCombo = makeControl(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
-        CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, IDC_DIFFICULTY);
     g_referenceLabel = makeControl(0, L"STATIC", L"请选择目标。实际价值以侦察结果为准。",
                                    SS_LEFT, IDC_REFERENCE_LABEL);
 
-    g_listGroup = makeControl(0, L"BUTTON", L"2. 本次侦察清单",
+    g_listGroup = makeControl(0, L"BUTTON", L"2. 次要目标侦察清单",
                               BS_GROUPBOX | WS_CLIPSIBLINGS, 0);
     g_lootList = makeControl(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                              LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_TABSTOP,
@@ -1091,9 +1187,11 @@ void createUi() {
     const HWND controls[] = {
         g_subtitleLabel, g_languageLabel, g_languageCombo,
         g_playerCountLabel, g_playerCountCombo, g_inputGroup,
+        g_difficultyLabel, g_difficultyCombo, g_primaryTargetLabel, g_primaryTargetCombo,
+        g_weeklyFirstCheck, g_retainPrimaryCheck,
         g_targetLabel, g_valueLabel,
         g_targetCombo, g_valueEdit, g_designatedCheck,
-        g_addButton, g_difficultyLabel, g_difficultyCombo,
+        g_addButton,
         g_referenceLabel, g_listGroup, g_lootList, g_statusLabel, g_removeButton,
         g_clearButton, g_calculateButton, g_exportButton, g_resultGroup, g_resultEdit};
     for (const HWND control : controls) {
@@ -1118,17 +1216,19 @@ void refreshLanguageUi() {
     const auto valueBeforeRefresh = getWindowText(g_valueEdit);
     setLocalizedText(g_mainWindow, L"科兹中心目标价值计算器");
     setLocalizedText(g_titleLabel, L"科兹中心目标价值计算器");
-    setLocalizedText(g_subtitleLabel,
-        L"录入侦察到的实际价值，自动求出各玩家独立 100% 背包的最高价值组合。");
+    setLocalizedText(g_subtitleLabel, L"按侦察价值计算拿取方案与总收益。");
     setLocalizedText(g_languageLabel, L"界面语言");
     setLocalizedText(g_playerCountLabel, L"游玩人数");
-    setLocalizedText(g_inputGroup, L"1. 添加侦察目标");
-    setLocalizedText(g_targetLabel, L"目标与地点（可输入关键字）");
+    setLocalizedText(g_inputGroup, L"1. 录入主要与次要目标");
+    setLocalizedText(g_primaryTargetLabel, L"主要目标");
+    setLocalizedText(g_weeklyFirstCheck, L"每周首次");
+    setLocalizedText(g_retainPrimaryCheck, L"保留主要目标");
+    setLocalizedText(g_targetLabel, L"次要目标与地点（可输入关键字）");
     setLocalizedText(g_valueLabel, L"实际价值（$）");
     setLocalizedText(g_designatedCheck, L"买家指定目标");
     setLocalizedText(g_addButton, L"加入清单");
     setLocalizedText(g_difficultyLabel, L"任务难度");
-    setLocalizedText(g_listGroup, L"2. 本次侦察清单");
+    setLocalizedText(g_listGroup, L"2. 次要目标侦察清单");
     setLocalizedText(g_removeButton, L"移除选中");
     setLocalizedText(g_clearButton, L"清空清单");
     setLocalizedText(g_calculateButton, L"计算最优方案");
@@ -1137,6 +1237,7 @@ void refreshLanguageUi() {
 
     rebuildPlayerCountOptions();
     rebuildDifficultyOptions();
+    rebuildPrimaryTargetOptions();
     rebuildTargetOptions();
     updateListColumnHeaders();
     updateReferenceLabel();
@@ -1201,6 +1302,15 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             return 0;
         }
         if (id == IDC_DIFFICULTY && notification == CBN_SELCHANGE) {
+            calculateAndDisplay();
+            return 0;
+        }
+        if (id == IDC_PRIMARY_TARGET && notification == CBN_SELCHANGE) {
+            updatePrimaryTargetControls();
+            calculateAndDisplay();
+            return 0;
+        }
+        if ((id == IDC_WEEKLY_FIRST || id == IDC_RETAIN_PRIMARY) && notification == BN_CLICKED) {
             calculateAndDisplay();
             return 0;
         }
