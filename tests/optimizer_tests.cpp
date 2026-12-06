@@ -25,7 +25,7 @@ int main() {
         const auto target = std::find_if(targets.begin(), targets.end(),
             [](const kortz::PrimaryTarget& item) { return item.name == L"巧取豪夺"; });
         check(target != targets.end(), "workbook target is available");
-        check(target->valueFor(false, false, false) == 365500, "standard primary target value");
+        check(target->valueFor(false, false, false) == 365000, "standard primary target value");
         check(target->valueFor(true, false, false) == 401500, "hard value uses workbook column");
         check(target->valueFor(false, true, false) == 1460000, "weekly value uses workbook column");
         check(target->valueFor(true, true, false) == 1606000, "hard weekly value uses workbook column");
